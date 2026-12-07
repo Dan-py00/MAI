@@ -934,7 +934,8 @@ class NPAttention:
         y_pre = y.transpose(0, 2, 1, 3).reshape(B, T, C)
         out = self.out.forward(y_pre)
         self._cache = {"q": q, "k": k, "v": v, "attn": attn,
-                       "past_len": past_len, "T": T, "Tk": Tk, "B": B, "C": C}
+                       "past_len": past_len, "T": T, "Tk": Tk, "B": B, "C": C,
+                       "causal": bool(past_len == 0 and T > 1)}
         return out, present
 
     def backward(self, dy):
@@ -946,6 +947,11 @@ class NPAttention:
         d_v = c["attn"].transpose(0, 1, 3, 2) @ d_y
         scale = 1.0 / math.sqrt(self.head_dim)
         d_scores = c["attn"] * (d_attn - np.sum(d_attn * c["attn"], axis=-1, keepdims=True)) * scale
+        if c.get("causal"):
+            # обнуляем градиент там, где causal mask запрещал attention
+            Tq = d_scores.shape[2]
+            causal_mask = np.tril(np.ones((Tq, Tk), dtype=bool))
+            d_scores = np.where(causal_mask[None, None, :, :], d_scores, 0.0)
         d_q = d_scores @ c["k"]
         d_k = d_scores.transpose(0, 1, 3, 2) @ c["q"]
         # обратный RoPE
@@ -1014,7 +1020,7 @@ class NPLayer:
             ye = self.experts[e].forward(xe)
             we = flat_p[tp, sp][:, None]
             out[tp] += ye * we
-            dispatch[e] = (tp, sp, we)
+            dispatch[e] = (tp, sp, we, ye)
         out = out.reshape(B, T, C)
         x3 = x2 + bus_out + out
         self._cache = {"x": x, "x2": x2, "zn": zn, "rms": rms, "rms2": rms2,
@@ -1027,20 +1033,14 @@ class NPLayer:
         B, T, C, k = c["B"], c["T"], c["C"], c["k"]
         N = B * T
         d_out = dy.reshape(N, C)
-        flat_z = c["zn"].reshape(N, C)
-        flat_idx = c["idx"].reshape(N, k)
-        flat_p = c["probs"].reshape(N, k)
 
         d_zn = np.zeros((N, C), dtype=np.float32)
         d_probs = np.zeros((N, k), dtype=np.float32)
-        for e, (tp, sp, we) in c["dispatch"].items():
+        for e, (tp, sp, we, ye) in c["dispatch"].items():
             d_ye = d_out[tp] * we
             d_xe = self.experts[e].backward(d_ye)
             d_zn[tp] += d_xe                      # градиент входа эксперта -> zn
-            d_probs[tp, sp] = np.sum(d_out[tp] * self.experts[e]._last_out, axis=-1) \
-                if hasattr(self.experts[e], "_last_out") else np.sum(d_out[tp] * (d_ye / np.maximum(we, 1e-9)), axis=-1)
-        # корректный d_probs: нужно ye (сохранён ниже), пересчитаем через кэш
-        # (см. примечание: ye хранится в dispatch)
+            d_probs[tp, sp] = np.sum(d_out[tp] * ye, axis=-1)
         # --- bus backward ---
         d_zn_bus = self.bus.backward(dy)
         d_zn_full = d_zn.reshape(B, T, C) + d_zn_bus
@@ -1237,10 +1237,12 @@ class NumpyEMoE:
         dh = d_x
         for layer in reversed(self.layers):
             dh = layer.backward(dh, aux_weight)
-        # embedding scatter-add
-        if self.tok_emb.requires_grad:
-            np.add.at(self.tok_emb.grad if self.tok_emb.grad is not None
-                      else np.zeros_like(self.tok_emb.data), self._last_input_ids, dh)
+        # embedding scatter-add (учитываем tie_embeddings: lm_head == tok_emb)
+        tgt = self.lm_head if self.lm_head.requires_grad else self.tok_emb
+        if tgt.requires_grad:
+            if tgt.grad is None:
+                tgt.grad = np.zeros_like(tgt.data)
+            np.add.at(tgt.grad, self._last_input_ids, dh)
         return dh
 
     def adamw_step(self, lr=3e-4, betas=(0.9, 0.95), eps=1e-8, weight_decay=0.01, state=None):
@@ -1601,19 +1603,25 @@ if HAS_TORCH:
             self.gate = new
 
         def forward(self, x):
-            logits = self.gate(x.float())
+            # gate в dtype входа (совместимость с .double() для parity-тестов);
+            # softmax/aux — во float32 для численного совпадения с numpy-бэкендом
+            if self.gate.weight.dtype != x.dtype:
+                logits = F.linear(x, self.gate.weight.to(x.dtype))
+            else:
+                logits = self.gate(x)
+            lf = logits.float()
             E = logits.size(-1)
             k = min(self.top_k, E)
-            vals, idx = torch.topk(logits, k, dim=-1)
+            vals, idx = torch.topk(lf, k, dim=-1)
             probs = F.softmax(vals, dim=-1).to(x.dtype)
-            importance = F.softmax(logits, dim=-1).mean(dim=(0, 1))
+            importance = F.softmax(lf, dim=-1).mean(dim=(0, 1))
             load = torch.zeros_like(importance)
             load.scatter_add_(0, idx.reshape(-1),
                               torch.ones(idx.numel(), device=logits.device, dtype=importance.dtype))
             load = load / max(1, idx.numel())
             aux = E * torch.sum(importance * load)
             if self.z_loss > 0:
-                aux = aux + self.z_loss * torch.logsumexp(logits, dim=-1).pow(2).mean()
+                aux = aux + self.z_loss * torch.logsumexp(lf, dim=-1).pow(2).mean()
             usage = (load * E / k).detach()
             return probs, idx, aux, usage
 
